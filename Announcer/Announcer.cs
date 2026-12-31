@@ -7,26 +7,26 @@ using LabApi.Features.Console;
 using LabApi.Features.Wrappers;
 using LabApi.Loader;
 using LabApi.Loader.Features.Plugins;
+using MEC;
 using PlayerRoles;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace Announcer
 {
     public class Announcer : Plugin<Config>
     {
-        private CancellationTokenSource _scanCancellationToken;
+        private CoroutineHandle _scanRoutine;
         public static bool ScanInProgress;
         public override string Name => "Announcer";
         public override string Description => "Announces via CASSIE how many classes are left and how many players are in each class";
         public override string Author => "adasjusk";
-        public override Version Version => new Version(2, 0, 0);
-        public override Version RequiredApiVersion => new Version(1, 1, 7);
+        public override Version Version => new Version(5, 0, 0);
+        public override Version RequiredApiVersion => new Version(LabApi.Features.LabApiProperties.CompiledVersion);
         public static Announcer Instance { get; private set; }
         private readonly Dictionary<string, ILang> _languages = new Dictionary<string, ILang>(StringComparer.OrdinalIgnoreCase);
         private ILang _lang;
@@ -61,7 +61,7 @@ namespace Announcer
             ServerEvents.RoundStarted -= OnRoundStarted;
             ServerEvents.RoundEnded -= OnRoundEnded;
             WarheadEvents.Detonated -= OnWarheadDetonated;
-            _scanCancellationToken?.Cancel();
+            StopScan();
             _languages.Clear();
             _lang = null;
             Instance = null;
@@ -78,19 +78,17 @@ namespace Announcer
         }
         private T LoadLang<T>(string code) where T : class, ILang, new()
         {
-            T fallback = new T();
+            // LoadConfig creates missing files
             try
             {
                 T loaded = ConfigurationLoader.LoadConfig<T>(this, $"Langs_{code}", false);
                 if (loaded != null)
                     return loaded;
+                Logger.Error($"Langs_{code} could not be read. Using the default text, the file was not changed.");
             }
-            catch
-            {
-                // fall through
-            }
-            ConfigurationLoader.SaveConfig(this, fallback, $"Langs_{code}", false);
-            return fallback;
+            catch (Exception ex)
+            {Logger.Error($"Langs_{code} could not be read. Using the default text, the file was not changed. {ex}");}
+            return new T();
         }
         private void ApplyLanguage(string lang)
         {
@@ -100,113 +98,88 @@ namespace Announcer
                 Logger.Warn($"Language '{lang}' is not supported, using English");
             }
         }
+        // config, translation, system
         private string DetectLanguageFromGame()
         {
             try
             {
-                string[] possiblePaths = new string[]
-                {
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SCP Secret Laboratory", "Translations"),
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SCP Secret Laboratory", "Translations"),
-                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Translations")
-                };
-
-                foreach (string basePath in possiblePaths)
-                {
-                    if (!Directory.Exists(basePath))
-                        continue;
-
-                    string[] langFiles = Directory.GetFiles(basePath, "*.txt");
-                    foreach (string file in langFiles)
-                    {
-                        string content = File.ReadAllText(file);
-                        if (content.Contains("menus.general.") || content.Contains("gameplay.") || content.Contains("interface."))
-                        {
-                            string fileName = Path.GetFileNameWithoutExtension(file).ToUpperInvariant();
-                            if (fileName == "ENGLISH" || fileName == "EN") return "EN";
-                            if (fileName == "GERMAN" || fileName == "DE" || fileName == "DEUTSCH") return "DE";
-                            if (fileName == "POLISH" || fileName == "PL" || fileName == "POLSKI") return "PL";
-                            if (fileName == "LITHUANIAN" || fileName == "LT" || fileName == "LIETUVIU") return "LT";
-                            if (fileName == "FRENCH" || fileName == "FR" || fileName == "FRANCAIS") return "FR";
-                            return fileName.Length == 2 ? fileName : "EN";  
-                }   }   }
-                string configPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SCP Secret Laboratory", "config_gameplay.txt");
+                string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SCP Secret Laboratory");
+                string configPath = Path.Combine(appData, "config_gameplay.txt");
                 if (File.Exists(configPath))
                 {
-                    string[] lines = File.ReadAllLines(configPath);
-                    foreach (string line in lines)
+                    foreach (string line in File.ReadAllLines(configPath))
                     {
-                        if (line.StartsWith("language=") || line.StartsWith("Language="))
+                        string[] parts = line.Split(new[] { '=', ':' }, 2);
+                        if (parts.Length == 2 && parts[0].Trim().Equals("language", StringComparison.OrdinalIgnoreCase))
                         {
-                            string lang = line.Split('=')[1].Trim().ToUpperInvariant();
-                            if (lang.Length >= 2)
-                                return lang.Substring(0, 2);
-            }   }   }   }
+                            string configured = ToLanguageCode(parts[1]);
+                            if (configured != null)
+                                return configured;
+                        }
+                    }
+                }
+
+                string[] translationPaths =
+                { Path.Combine(appData, "Translations"), Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Translations")};
+                List<string> installed = translationPaths
+                    .Where(Directory.Exists)
+                    .SelectMany(Directory.GetFileSystemEntries)
+                    .Select(path => ToLanguageCode(Path.GetFileNameWithoutExtension(path)))
+                    .Where(code => code != null && code != "EN")
+                    .Distinct()
+                    .ToList();
+                if (installed.Count == 1)
+                    return installed[0];
+            }
             catch (Exception ex)
             {
-                Logger.Debug($"Language detection error: {ex.Message}");
+                Logger.Warn($"Language detection error: {ex.Message}");
             }
-            return null;
+            return ToLanguageCode(CultureInfo.CurrentUICulture.TwoLetterISOLanguageName);
+        }
+        private static string ToLanguageCode(string name)
+        {
+            switch (name.Trim().Trim('"').ToUpperInvariant())
+            {
+                case "EN": case "ENGLISH": return "EN";
+                case "DE": case "GERMAN": case "DEUTSCH": return "DE";
+                case "PL": case "POLISH": case "POLSKI": return "PL";
+                case "LT": case "LITHUANIAN": case "LIETUVIU": case "LIETUVIŲ": return "LT";
+                case "FR": case "FRENCH": case "FRANCAIS": case "FRANÇAIS": return "FR";
+                default: return null;
+            }
         }
         private void OnRoundStarted()
         {
-            ScanInProgress = false;
-            _scanCancellationToken?.Cancel();
-            _scanCancellationToken = new CancellationTokenSource();
+            StopScan();
             if (Config.RegularScanning)
-            {
-                Task.Run(() => ScanLoop(_scanCancellationToken.Token));
-            }
+                _scanRoutine = Timing.RunCoroutine(ScanLoop());
         }
         private void OnRoundEnded(RoundEndedEventArgs _)
-        {
-            _scanCancellationToken?.Cancel();
-            ScanInProgress = false;
-        }
+        { StopScan(); }
         private void OnWarheadDetonated(WarheadDetonatedEventArgs _)
         {
             if (!Config.ScanAfterNuke)
-            {
-                _scanCancellationToken?.Cancel();
-            }
+                StopScan();
         }
-        private async Task ScanLoop(CancellationToken cancellationToken)
+        private void StopScan()
         {
-            try
+            Timing.KillCoroutines(_scanRoutine);
+            ScanInProgress = false;
+        }
+        private IEnumerator<float> ScanLoop()
+        {
+            while (true)
             {
-                while (!cancellationToken.IsCancellationRequested)
-                {
-                    while (Player.List.Count(p => p.IsAlive) < 1 && !cancellationToken.IsCancellationRequested)
-                    {
-                        await Task.Delay(1000, cancellationToken);
-                    }
-                    if (cancellationToken.IsCancellationRequested)
-                        break;
+                while (ScanInProgress || !Player.List.Any(p => p.IsAlive))
+                    yield return Timing.WaitForSeconds(1f);
 
-                    if (ScanInProgress)
-                    {
-                        await Task.Delay(1000, cancellationToken);
-                        continue;
-                    }
-                    ScanInProgress = true;
-                    string cassie = _lang.ScanStartMessageCassie.Replace("{LENGTH}", Config.ScanLength.ToString());
-                    string caption = _lang.ScanStartMessageCaption.Replace("{LENGTH}", Config.ScanLength.ToString());
-                    Broadcast(cassie, caption);
-                    await Task.Delay(TimeSpan.FromSeconds(Config.ScanLength), cancellationToken);
-                    if (!cancellationToken.IsCancellationRequested)
-                        PerformScan();
-
-                    await Task.Delay(TimeSpan.FromMinutes(Config.DelayAfterScanMinutes), cancellationToken);
-                    ScanInProgress = false;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error($"Error in scan loop: {ex}");
-                ScanInProgress = false;
+                ScanInProgress = true;
+                string length = Config.ScanLength.ToString(CultureInfo.InvariantCulture);
+                Broadcast(_lang.ScanStartMessageCassie.Replace("{LENGTH}", length), _lang.ScanStartMessageCaption.Replace("{LENGTH}", length));
+                yield return Timing.WaitForSeconds(Math.Max(0f, Config.ScanLength));
+                PerformScan();
+                yield return Timing.WaitForSeconds(Math.Max(1f, Config.DelayAfterScanMinutes * 60f));
             }
         }
         public void PerformScan()
@@ -219,6 +192,7 @@ namespace Announcer
                 int guardCount = 0;
                 int mtfCount = 0;
                 int chaosCount = 0;
+                int otherCount = 0;
                 foreach (Player item in Player.List)
                 {
                     if (!item.IsAlive)
@@ -244,9 +218,12 @@ namespace Announcer
                         case Team.ChaosInsurgency:
                             chaosCount++;
                             break;
+                        default:
+                            otherCount++;
+                            break;
                     }
                 }
-                if (scpCount + classDCount + scientistCount + guardCount + mtfCount + chaosCount == 0)
+                if (scpCount + classDCount + scientistCount + guardCount + mtfCount + chaosCount + otherCount == 0)
                 {
                     Broadcast(_lang.ScanNobodyMessageCassie, _lang.ScanNobodyMessageCaption);
                     ScanInProgress = false;
@@ -260,7 +237,7 @@ namespace Announcer
                 AddCount(cassieParts, captionParts, chaosCount, _lang.ChaosSingularCassie, _lang.ChaosPluralCassie, _lang.ChaosSingularCaption, _lang.ChaosPluralCaption);
                 AddCount(cassieParts, captionParts, mtfCount, _lang.MtfSingularCassie, _lang.MtfPluralCassie, _lang.MtfSingularCaption, _lang.MtfPluralCaption);
                 AddCount(cassieParts, captionParts, scientistCount, _lang.ScientistSingularCassie, _lang.ScientistPluralCassie, _lang.ScientistSingularCaption, _lang.ScientistPluralCaption);
-
+                AddCount(cassieParts, captionParts, otherCount, _lang.OtherSingularCassie, _lang.OtherPluralCassie, _lang.OtherSingularCaption, _lang.OtherPluralCaption);
                 string cassie = new StringBuilder(_lang.ScanCompleteCassie).Append(string.Join(" . ", cassieParts)).ToString();
                 string caption = new StringBuilder(_lang.ScanCompleteCaption).Append(string.Join(", ", captionParts)).ToString();
                 Broadcast(cassie, caption);

@@ -3,7 +3,7 @@ namespace Announcer
 {
     public class Config
     {
-        [Description("Automatically detect language from game translation files")]
+        [Description("Automatically detect language from the server config, translation files or the system")]
         public bool AutoDetectLanguage { get; set; } = false;
         [Description("Language code to use (EN, DE, PL, LT, FR) when AutoDetectLanguage is false")]
         public string Language { get; set; } = "EN";

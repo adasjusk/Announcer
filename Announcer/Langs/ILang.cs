@@ -32,4 +32,8 @@ namespace Announcer.Langs
         string ScientistPluralCassie { get; set; }
         string ScientistSingularCaption { get; set; }
         string ScientistPluralCaption { get; set; }
+        string OtherSingularCassie { get; set; }
+        string OtherPluralCassie { get; set; }
+        string OtherSingularCaption { get; set; }
+        string OtherPluralCaption { get; set; }
 }   }
